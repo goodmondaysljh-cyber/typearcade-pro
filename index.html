@@ -293,6 +293,14 @@ Check your Browserslist config to be sure that your targets are set up correctly
       <div class="flex items-center gap-1.5"><span class="text-xs font-bold text-slate-400" id="difficulty-label">🎚️ 난이도</span><div id="difficulty-buttons" class="flex gap-1"></div></div>
       </div>
 
+      <div id="profile-bar" class="flex items-center gap-1.5 bg-slate-900/80 px-3 py-1.5 rounded-xl border border-white/10">
+        <span id="profile-label" class="text-xs font-bold text-slate-400">👤 프로필</span>
+        <select id="profile-select" aria-label="Profile" class="bg-transparent text-sm font-bold text-cyan-300 focus:outline-none cursor-pointer max-w-[9rem]"></select>
+        <button id="btn-profile-add" title="새 프로필" class="px-1.5 py-0.5 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 border border-white/10 text-xs font-bold transition">＋</button>
+        <button id="btn-profile-rename" title="이름 변경" class="px-1.5 py-0.5 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 border border-white/10 text-xs font-bold transition">✎</button>
+        <button id="btn-profile-delete" title="프로필 삭제" class="px-1.5 py-0.5 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 border border-white/10 text-xs font-bold transition">🗑</button>
+      </div>
+
       <button id="btn-mute" title="단축키: F9" class="px-3 py-2 rounded-xl bg-slate-800/80 hover:bg-slate-700/80 border border-white/10 text-xs font-bold flex items-center gap-1.5 transition">
         <span id="mute-icon">🔊</span>
         <span id="mute-text" class="hidden md:inline">타건음 ON</span>
@@ -1009,6 +1017,62 @@ Check your Browserslist config to be sure that your targets are set up correctly
     const STORAGE_KEY_SETTINGS = "typearcade_pro_settings_v1";
     const STORAGE_KEY_REPORT = "typearcade_pro_report_v1";
 
+    /*************************************************************************
+     * 기기 내 프로필 분리 (공유 기기에서 기록이 섞이는 문제 보완)
+     * - 기본 프로필("default")은 기존 키를 그대로 사용 → 기존 기록 자동 승계, 복사/삭제 없음
+     * - 추가 프로필은 "<기존키>__p_<id>" 키를 사용 → 설정(언어 포함)·기록 완전 분리
+     * - 프로필 목록/활성 프로필만 별도 키에 저장. 서버 전송 없음(현행 구조 유지)
+     *************************************************************************/
+    const STORAGE_KEY_PROFILES = "typearcade_pro_profiles_v1";
+    const DEFAULT_PROFILE_ID = "default";
+    const MAX_PROFILES = 10;
+
+    function sanitizeProfileRegistry(raw) {
+      const fallback = { activeId: DEFAULT_PROFILE_ID, profiles: [{ id: DEFAULT_PROFILE_ID, name: null }] };
+      if (!raw || typeof raw !== "object" || !Array.isArray(raw.profiles)) return fallback;
+      const seen = new Set();
+      const profiles = [];
+      for (const item of raw.profiles) {
+        if (!item || typeof item.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(item.id)) continue;
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        profiles.push({ id: item.id, name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 20) : null });
+        if (profiles.length >= MAX_PROFILES) break;
+      }
+      if (!seen.has(DEFAULT_PROFILE_ID)) profiles.unshift({ id: DEFAULT_PROFILE_ID, name: null });
+      const activeId = profiles.some(pr => pr.id === raw.activeId) ? raw.activeId : DEFAULT_PROFILE_ID;
+      return { activeId, profiles };
+    }
+
+    function loadProfileRegistry() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY_PROFILES);
+        // 레지스트리가 없으면 기존 사용자: 기본 프로필만 있는 것으로 간주하고
+        // 사용자가 프로필을 만들거나 전환할 때까지 아무것도 쓰지 않는다.
+        if (!raw) return sanitizeProfileRegistry(null);
+        return sanitizeProfileRegistry(JSON.parse(raw));
+      } catch (e) {
+        return sanitizeProfileRegistry(null);
+      }
+    }
+
+    let profileRegistry = loadProfileRegistry();
+
+    function saveProfileRegistry() {
+      try { localStorage.setItem(STORAGE_KEY_PROFILES, JSON.stringify(profileRegistry)); } catch (e) {}
+    }
+    function activeProfileId() { return profileRegistry.activeId; }
+    function settingsKeyFor(id) { return id === DEFAULT_PROFILE_ID ? STORAGE_KEY_SETTINGS : STORAGE_KEY_SETTINGS + "__p_" + id; }
+    function reportKeyFor(id) { return id === DEFAULT_PROFILE_ID ? STORAGE_KEY_REPORT : STORAGE_KEY_REPORT + "__p_" + id; }
+    function currentSettingsKey() { return settingsKeyFor(activeProfileId()); }
+    function currentReportKey() { return reportKeyFor(activeProfileId()); }
+    function profileDisplayName(pr) {
+      if (pr.name) return pr.name;
+      return pr.id === DEFAULT_PROFILE_ID
+        ? ((typeof isEnglish === "function" && isEnglish()) ? "Default" : "기본 프로필")
+        : pr.id;
+    }
+
     const defaultSettings = {
       grade: "elem_high",
       lang: "ko",
@@ -1104,11 +1168,22 @@ Check your Browserslist config to be sure that your targets are set up correctly
     }
 
     function loadStorage() {
+      // 프로필 전환 시 이전 프로필의 설정/기록이 남지 않도록 먼저 기본값으로 되돌린다.
+      AppState.settings = { ...defaultSettings };
+      AppState.report = JSON.parse(JSON.stringify(defaultReport));
       try {
-        const s = localStorage.getItem(STORAGE_KEY_SETTINGS);
+        const s = localStorage.getItem(currentSettingsKey());
         if (s) AppState.settings = { ...defaultSettings, ...JSON.parse(s) };
-        const r = localStorage.getItem(STORAGE_KEY_REPORT);
-        if (r) AppState.report = { ...JSON.parse(JSON.stringify(defaultReport)), ...JSON.parse(r) };
+        const r = localStorage.getItem(currentReportKey());
+        if (r) {
+          const parsed = JSON.parse(r);
+          AppState.report = {
+            ...JSON.parse(JSON.stringify(defaultReport)),
+            ...parsed,
+            highScores: { ...defaultReport.highScores, ...(parsed.highScores || {}) },
+            weakWords: { ...(parsed.weakWords || {}) }
+          };
+        }
       } catch (e) {
         console.warn("Storage load failed:", e);
       }
@@ -1116,12 +1191,12 @@ Check your Browserslist config to be sure that your targets are set up correctly
 
     function saveSettings() {
       try {
-        localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(AppState.settings));
+        localStorage.setItem(currentSettingsKey(), JSON.stringify(AppState.settings));
       } catch (e) {
         // 이미지 용량 초과 시 customData 제외하고 저장
         const fallback = { ...AppState.settings, bgCustomData: null };
         try {
-          localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(fallback));
+          localStorage.setItem(currentSettingsKey(), JSON.stringify(fallback));
           showToast("이미지 용량이 커서 현재 세션에만 적용됩니다.", "warn");
         } catch (err) {}
       }
@@ -1129,8 +1204,160 @@ Check your Browserslist config to be sure that your targets are set up correctly
 
     function saveReport() {
       try {
-        localStorage.setItem(STORAGE_KEY_REPORT, JSON.stringify(AppState.report));
+        localStorage.setItem(currentReportKey(), JSON.stringify(AppState.report));
       } catch (e) {}
+    }
+
+    function renderProfileBar() {
+      const sel = document.getElementById("profile-select");
+      if (!sel) return;
+      const en = typeof isEnglish === "function" && isEnglish();
+      const label = document.getElementById("profile-label");
+      if (label) label.textContent = en ? "👤 Profile" : "👤 프로필";
+      const addBtn = document.getElementById("btn-profile-add");
+      if (addBtn) addBtn.title = en ? "New profile" : "새 프로필";
+      const renBtn = document.getElementById("btn-profile-rename");
+      if (renBtn) renBtn.title = en ? "Rename profile" : "이름 변경";
+      const delBtn = document.getElementById("btn-profile-delete");
+      if (delBtn) {
+        delBtn.title = en ? "Delete profile" : "프로필 삭제";
+        // 기본 프로필(기존 기록 승계분)은 삭제 불가
+        delBtn.disabled = activeProfileId() === DEFAULT_PROFILE_ID;
+        delBtn.classList.toggle("opacity-40", delBtn.disabled);
+      }
+      sel.innerHTML = "";
+      for (const pr of profileRegistry.profiles) {
+        const opt = document.createElement("option");
+        opt.value = pr.id;
+        opt.textContent = profileDisplayName(pr);
+        opt.className = "bg-slate-900 text-white";
+        sel.appendChild(opt);
+      }
+      sel.value = activeProfileId();
+    }
+
+    function switchProfile(id) {
+      if (!profileRegistry.profiles.some(pr => pr.id === id)) return false;
+      if (id === activeProfileId()) { renderProfileBar(); return true; }
+      if (AppState.isRunning && typeof endGame === "function") endGame(); // 진행 중 기록은 이전 프로필에 저장
+      saveSettings();
+      saveReport();
+      const prevLang = AppState.settings.lang;
+      profileRegistry.activeId = id;
+      saveProfileRegistry();
+      loadStorage();
+      // 영어→한국어는 기존 언어 전환과 동일하게 새로고침해야 화면 문구가 완전히 복원된다.
+      if (prevLang === "en" && AppState.settings.lang !== "en") { location.reload(); return true; }
+      if (typeof applyVisualSettings === "function") applyVisualSettings();
+      renderProfileBar();
+      if (typeof applyLanguage === "function") applyLanguage();
+      if (typeof renderGameNav === "function") renderGameNav();
+      const pr = profileRegistry.profiles.find(x => x.id === id);
+      showToast((typeof isEnglish === "function" && isEnglish())
+        ? `👤 Profile: ${profileDisplayName(pr)}`
+        : `👤 프로필 전환: ${profileDisplayName(pr)}`);
+      return true;
+    }
+
+    function validProfileName(name) {
+      const trimmed = (name || "").trim().slice(0, 20);
+      if (!trimmed) return null;
+      const dup = profileRegistry.profiles.some(pr => profileDisplayName(pr).toLowerCase() === trimmed.toLowerCase());
+      return dup ? null : trimmed;
+    }
+
+    function createProfile(name) {
+      if (profileRegistry.profiles.length >= MAX_PROFILES) return null;
+      const trimmed = validProfileName(name);
+      if (!trimmed) return null;
+      const id = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+      profileRegistry.profiles.push({ id, name: trimmed });
+      // 새 프로필은 빈 기록으로 시작한다. 언어만 현재 언어를 이어받아
+      // 생성 직후 화면 언어가 갑자기 바뀌지 않게 하고, 이후에는 프로필별로 독립 저장된다.
+      try {
+        localStorage.setItem(settingsKeyFor(id), JSON.stringify({ ...defaultSettings, lang: AppState.settings.lang }));
+      } catch (e) {}
+      saveProfileRegistry();
+      switchProfile(id);
+      return id;
+    }
+
+    function renameProfile(id, name) {
+      const pr = profileRegistry.profiles.find(x => x.id === id);
+      if (!pr) return false;
+      const trimmed = (name || "").trim().slice(0, 20);
+      if (!trimmed) return false;
+      const dup = profileRegistry.profiles.some(x => x.id !== id && profileDisplayName(x).toLowerCase() === trimmed.toLowerCase());
+      if (dup) return false;
+      pr.name = trimmed;
+      saveProfileRegistry();
+      renderProfileBar();
+      return true;
+    }
+
+    function deleteProfile(id) {
+      if (id === DEFAULT_PROFILE_ID) return false; // 기존 기록 승계 프로필은 삭제 불가
+      const idx = profileRegistry.profiles.findIndex(x => x.id === id);
+      if (idx < 0) return false;
+      const wasActive = activeProfileId() === id;
+      profileRegistry.profiles.splice(idx, 1);
+      try {
+        localStorage.removeItem(settingsKeyFor(id));
+        localStorage.removeItem(reportKeyFor(id));
+      } catch (e) {}
+      if (wasActive) {
+        // 삭제된 프로필의 값을 저장하지 않도록 활성 프로필을 먼저 기본으로 되돌린 뒤 로드한다.
+        const prevLang = AppState.settings.lang;
+        profileRegistry.activeId = DEFAULT_PROFILE_ID;
+        saveProfileRegistry();
+        loadStorage();
+        if (prevLang === "en" && AppState.settings.lang !== "en") { location.reload(); return true; }
+        if (typeof applyVisualSettings === "function") applyVisualSettings();
+        if (typeof applyLanguage === "function") applyLanguage();
+        if (typeof renderGameNav === "function") renderGameNav();
+      } else {
+        saveProfileRegistry();
+      }
+      renderProfileBar();
+      return true;
+    }
+
+    function initProfileBar() {
+      const sel = document.getElementById("profile-select");
+      if (!sel || sel.dataset.bound) return;
+      sel.dataset.bound = "1";
+      sel.addEventListener("change", () => switchProfile(sel.value));
+      document.getElementById("btn-profile-add").addEventListener("click", () => {
+        const en = typeof isEnglish === "function" && isEnglish();
+        if (profileRegistry.profiles.length >= MAX_PROFILES) {
+          showToast(en ? `Up to ${MAX_PROFILES} profiles` : `프로필은 최대 ${MAX_PROFILES}개까지 만들 수 있습니다.`, "warn");
+          return;
+        }
+        const name = window.prompt(en ? "New profile name (records start empty)" : "새 프로필 이름 (기록은 빈 상태에서 시작합니다)", "");
+        if (name === null) return;
+        if (!createProfile(name)) {
+          showToast(en ? "Enter a different, non-empty name." : "비어 있지 않은 다른 이름을 입력해 주세요.", "warn");
+        }
+      });
+      document.getElementById("btn-profile-rename").addEventListener("click", () => {
+        const en = typeof isEnglish === "function" && isEnglish();
+        const pr = profileRegistry.profiles.find(x => x.id === activeProfileId());
+        const name = window.prompt(en ? "Profile name" : "프로필 이름", pr ? profileDisplayName(pr) : "");
+        if (name === null) return;
+        if (!renameProfile(activeProfileId(), name)) {
+          showToast(en ? "Enter a different, non-empty name." : "비어 있지 않은 다른 이름을 입력해 주세요.", "warn");
+        }
+      });
+      document.getElementById("btn-profile-delete").addEventListener("click", () => {
+        const en = typeof isEnglish === "function" && isEnglish();
+        const pr = profileRegistry.profiles.find(x => x.id === activeProfileId());
+        if (!pr || pr.id === DEFAULT_PROFILE_ID) return;
+        const ok = window.confirm(en
+          ? `Delete profile "${profileDisplayName(pr)}" and its records on this device?`
+          : `프로필 "${profileDisplayName(pr)}"과(와) 이 기기의 기록을 삭제할까요?`);
+        if (ok) deleteProfile(pr.id);
+      });
+      renderProfileBar();
     }
 
     function showToast(msg, type = "info") {
@@ -3321,6 +3548,7 @@ Check your Browserslist config to be sure that your targets are set up correctly
       const diffLabel = document.getElementById("difficulty-label");
       if (diffLabel) diffLabel.textContent = isEnglish() ? "🎚️ Difficulty" : "🎚️ 난이도";
       if (typeof renderDifficultyButtons === "function") renderDifficultyButtons();
+      if (typeof renderProfileBar === "function") renderProfileBar();
       if (typeof sweepEnglish === "function") sweepEnglish();
     }
     document.getElementById("btn-lang").addEventListener("click", () => {
@@ -3472,6 +3700,7 @@ Check your Browserslist config to be sure that your targets are set up correctly
     // 초기 실행
     window.onload = function () {
       loadStorage();
+      initProfileBar();
       applyVisualSettings();
       renderGameNav();
       selectGame("stairs");
